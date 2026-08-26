@@ -57,3 +57,5 @@ try:
     print(f"Success! {num_records} records have been loaded into the database.")
 except Exception as e:
     print(f"Database error: {e}")
+
+df.to_csv("transactions.csv",index=False)
