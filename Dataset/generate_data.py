@@ -59,3 +59,5 @@ except Exception as e:
     print(f"Database error: {e}")
 
 df.to_csv("transactions.csv",index=False)
+df1=pd.read_csv("Dataset\Retail_Transaction_Dataset.csv")
+df1.to_csv("Retail_dataset.csv",index=False)

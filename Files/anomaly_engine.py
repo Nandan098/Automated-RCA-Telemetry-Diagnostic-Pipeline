@@ -15,7 +15,8 @@ engine = create_engine(connection_string)
 
 # --- 2. SQL Extraction (Transactions & Campaigns) ---
 print("Extracting metrics and business context...")
-# (Using the same heavy SQL query from the previous step)
+# We keep the 7-day rolling average in SQL for speed, but remove the standard deviation 
+# since we are moving to a Median/MAD approach in Python.
 sql_query = """
 WITH DailyStoreMetrics AS (
     SELECT DATE(timestamp) AS sales_date, store_id, SUM(quantity_sold) AS daily_volume, SUM(total_revenue) AS daily_revenue, AVG(discount_applied) AS avg_discount
@@ -23,13 +24,10 @@ WITH DailyStoreMetrics AS (
 ),
 RollingStats AS (
     SELECT sales_date, store_id, daily_revenue, avg_discount,
-        AVG(daily_revenue) OVER(PARTITION BY store_id ORDER BY sales_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS rolling_7d_avg,
-        COALESCE(STDDEV_SAMP(daily_revenue) OVER(PARTITION BY store_id ORDER BY sales_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW), 1) AS rolling_7d_stddev
+        AVG(daily_revenue) OVER(PARTITION BY store_id ORDER BY sales_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS rolling_7d_avg
     FROM DailyStoreMetrics
 )
-SELECT sales_date, store_id, daily_revenue, avg_discount, rolling_7d_avg,
-    ABS(daily_revenue - rolling_7d_avg) / rolling_7d_stddev AS sql_calculated_z_score
-FROM RollingStats ORDER BY store_id, sales_date;
+SELECT * FROM RollingStats ORDER BY store_id, sales_date;
 """
 df = pd.read_sql(sql_query, engine)
 campaigns_df = pd.read_sql("SELECT * FROM active_campaigns", engine)
@@ -39,16 +37,42 @@ df['sales_date'] = pd.to_datetime(df['sales_date'])
 campaigns_df['start_date'] = pd.to_datetime(campaigns_df['start_date'])
 campaigns_df['end_date'] = pd.to_datetime(campaigns_df['end_date'])
 
-# --- 3. Mathematical Thresholds ---
-df['revenue_anomaly'] = df['sql_calculated_z_score'] > 3
+# --- 3. Mathematical Thresholds (Custom Statistical Engine) ---
+print("Applying non-normal statistical sensors...")
 
-def detect_anomalies_iqr(data, column):
-    Q1 = np.percentile(data[column], 25)
-    Q3 = np.percentile(data[column], 75)
-    IQR = Q3 - Q1
-    return (data[column] < (Q1 - 1.5 * IQR)) | (data[column] > (Q3 + 1.5 * IQR))
+# REVENUE: 30-Day Rolling MAD & Robust Z-Score
+df['rev_deviation'] = df['daily_revenue'] - df['rolling_7d_avg']
 
-df['discount_anomaly'] = detect_anomalies_iqr(df, 'avg_discount')
+# Calculate 30-day rolling median of the deviation per store
+df['rolling_median'] = df.groupby('store_id')['rev_deviation'].transform(lambda x: x.rolling(30, min_periods=1).median())
+
+# Calculate 30-day rolling Median Absolute Deviation (MAD)
+def calc_mad(x):
+    return np.median(np.abs(x - np.median(x)))
+
+df['rolling_mad'] = df.groupby('store_id')['rev_deviation'].transform(lambda x: x.rolling(30, min_periods=1).apply(calc_mad, raw=True))
+
+epsilon = 1e-6
+df['robust_z_score'] = 0.6745 * (df['rev_deviation'] - df['rolling_median']) / (df['rolling_mad'] + epsilon)
+df['revenue_anomaly'] = df['robust_z_score'].abs() > 3.5
+
+# DISCOUNT: Zero-Filtered, Log-Transformed Rolling IQR
+df['discount_anomaly'] = False
+active_mask = df['avg_discount'] > 0
+
+if active_mask.sum() > 0:
+    # Apply log1p transformation to fix right-skew on active discounts
+    df.loc[active_mask, 'log_discount'] = np.log1p(df.loc[active_mask, 'avg_discount'])
+    
+    # Calculate Rolling 30-day Q1 and Q3 on the normalized data per store
+    df.loc[active_mask, 'rolling_q1'] = df[active_mask].groupby('store_id')['log_discount'].transform(lambda x: x.rolling(30, min_periods=1).quantile(0.25))
+    df.loc[active_mask, 'rolling_q3'] = df[active_mask].groupby('store_id')['log_discount'].transform(lambda x: x.rolling(30, min_periods=1).quantile(0.75))
+    
+    df.loc[active_mask, 'iqr'] = df.loc[active_mask, 'rolling_q3'] - df.loc[active_mask, 'rolling_q1']
+    df.loc[active_mask, 'upper_fence'] = df.loc[active_mask, 'rolling_q3'] + 1.5 * df.loc[active_mask, 'iqr']
+    
+    # Flag breaches
+    df.loc[active_mask, 'discount_anomaly'] = df.loc[active_mask, 'log_discount'] > df.loc[active_mask, 'upper_fence']
 
 # --- 4. Contextual Business Logic & Telemetry Logging ---
 print("Cross-referencing anomalies with active marketing campaigns...")
@@ -58,7 +82,6 @@ for index, row in df[df['revenue_anomaly'] | df['discount_anomaly']].iterrows():
     
     # Check if this date falls inside any active campaign
     active_promo = campaigns_df[(campaigns_df['start_date'] <= sales_date) & (campaigns_df['end_date'] >= sales_date)]
-    
     is_planned_event = not active_promo.empty
     
     if row['revenue_anomaly']:
